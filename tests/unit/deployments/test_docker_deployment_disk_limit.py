@@ -8,6 +8,7 @@ Tests cover:
 - XFS project quota fallback for containerd image store
 """
 
+import shlex
 import subprocess
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -225,6 +226,78 @@ class TestSetupRootfsQuotaXfs:
         deployment._setup_rootfs_quota_xfs()
 
         assert deployment._rootfs_xfs_prjid is None
+
+
+class TestKataDiskQuotaSharing:
+    @pytest.fixture
+    def deployment(self, tmp_path):
+        with patch("rock.deployments.docker.DockerSandboxValidator"):
+            deployment = DockerDeployment(
+                container_name="kata-sandbox",
+                use_kata_runtime=True,
+                kata_disk_base_path=str(tmp_path),
+                kata_disk_size="100G",
+                disk="60G",
+                port=22555,
+            )
+        (tmp_path / "kata-sandbox.img").touch()
+        return deployment
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("is_containerd", [False, True])
+    async def test_kata_disk_joins_log_project_only_on_overlay2(self, deployment, tmp_path, is_containerd, monkeypatch):
+        log_root = tmp_path / "logs"
+        log_dir = str(log_root / "kata-sandbox")
+        events = []
+        _make_start_mocks(deployment)
+        monkeypatch.setattr("rock.deployments.docker.env_vars.ROCK_LOGGING_PATH", str(log_root))
+
+        def run_command(args, **kwargs):
+            events.append(args)
+            if args[0] == "findmnt":
+                return _make_subprocess_result(stdout="/data/xfs_root")
+            if args[0] == "xfs_io":
+                return _make_subprocess_result(stdout="projid = 123")
+            return _make_subprocess_result()
+
+        with (
+            patch("rock.deployments.docker.DockerUtil.detect_storage_opt_support", return_value=True),
+            patch("rock.deployments.docker.DockerUtil.detect_containerd_image_store", return_value=is_containerd),
+            patch("rock.deployments.docker.DockerUtil.is_xfs_prjquota_path", return_value=True),
+            patch("rock.deployments.docker.random.randint", return_value=0),
+            patch("rock.deployments.docker.RemoteSandboxRuntime"),
+            patch.object(deployment, "_get_docker_rootfs_prjid_and_upper_dir", return_value=(123, str(tmp_path))),
+            patch.object(deployment, "_get_container_upper_dir", return_value=str(tmp_path)),
+            patch.object(deployment, "_prepare_kata_disk"),
+            patch.object(deployment, "_setup_local_volumes_quota_shared"),
+            patch.object(deployment, "_docker_create", side_effect=lambda _: events.append("docker create")),
+            patch.object(deployment, "_docker_start", side_effect=lambda: events.append("docker start")),
+            patch("rock.deployments.docker.subprocess.run", side_effect=run_command),
+        ):
+            await deployment.start()
+
+        project_id = deployment._rootfs_xfs_prjid if is_containerd else 123
+        log_binding = ["xfs_quota", "-x", "-c", f"project -s -p {shlex.quote(log_dir)} {project_id}", "/data/xfs_root"]
+        disk_binding = ["xfs_io", "-c", f"chproj {project_id}", "-c", "lsproj", str(tmp_path / "kata-sandbox.img")]
+        limits = [event for event in events if isinstance(event, list) and event[3].startswith("limit -p")]
+        if is_containerd:
+            assert not any(isinstance(event, list) and event[0] == "xfs_io" for event in events)
+            assert limits == [["xfs_quota", "-x", "-c", f"limit -p bhard=60G {project_id}", "/data/xfs_root"]]
+            assert events.index("docker create") < events.index("docker start") < events.index(limits[0])
+            assert events.index(limits[0]) < events.index(log_binding)
+        else:
+            assert events.index("docker create") < events.index(log_binding) < events.index(disk_binding)
+            assert events.index(disk_binding) < events.index("docker start")
+            assert limits == []
+
+    @pytest.mark.parametrize("stdout", ["projid = 0", "invalid project ID -- 123"])
+    def test_project_assignment_must_be_visible_on_the_backing_file(self, deployment, tmp_path, stdout):
+        with (
+            patch.object(deployment, "_get_docker_rootfs_prjid_and_upper_dir", return_value=(123, str(tmp_path))),
+            patch("rock.deployments.docker.subprocess.run", return_value=_make_subprocess_result(stdout=stdout)),
+            pytest.raises(RuntimeError, match="Failed to attach Kata disk"),
+        ):
+            deployment._setup_kata_disk_quota_shared()
 
 
 class TestCleanupRootfsXfsQuota:
