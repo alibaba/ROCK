@@ -6,6 +6,7 @@ import os
 import random
 import re
 import shlex
+import stat
 import subprocess
 import time
 import uuid
@@ -503,6 +504,38 @@ class DockerDeployment(AbstractDeployment):
         except (subprocess.CalledProcessError, subprocess.TimeoutExpired, OSError) as e:
             logger.warning(f"Failed to share rootfs prjid with log dir {log_file_path!r}: {e}")
 
+    def _setup_kata_disk_quota_shared(self) -> None:
+        """Charge the Kata backing file to the existing rootfs and log quota."""
+        if not self._config.use_kata_runtime or self._effective_disk is None:
+            return
+
+        project_id, upper_dir = self._get_docker_rootfs_prjid_and_upper_dir()
+        if project_id is None or upper_dir is None:
+            logger.warning(f"[{self._container_name}] Rootfs project unavailable for Kata disk quota")
+            return
+
+        disk_path = self._get_kata_disk_image_path()
+        disk_stat = os.stat(disk_path, follow_symlinks=False)
+        if not stat.S_ISREG(disk_stat.st_mode):
+            raise RuntimeError(f"Kata disk {disk_path!r} must be a regular file")
+        if disk_stat.st_dev != os.stat(upper_dir).st_dev:
+            logger.warning(f"Kata disk {disk_path!r} and rootfs {upper_dir!r} are on different filesystems")
+            return
+
+        result = subprocess.run(
+            ["xfs_io", "-c", f"chproj {project_id}", "-c", "lsproj", disk_path],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            env={**os.environ, "LC_ALL": "C"},
+        )
+        match = re.fullmatch(r"projid\s*=\s*(\d+)", result.stdout.strip())
+        if result.returncode != 0 or not match or int(match.group(1)) != project_id:
+            detail = result.stderr.strip() or result.stdout.strip()
+            raise RuntimeError(f"Failed to attach Kata disk {disk_path!r} to rootfs prjid={project_id}: {detail}")
+
+        logger.info(f"Attached Kata disk {disk_path!r} to rootfs prjid={project_id}")
+
     def _get_container_upper_dir(self) -> str | None:
         """Return the overlay UpperDir for the container.
 
@@ -843,6 +876,8 @@ class DockerDeployment(AbstractDeployment):
                 # create→start gap (prjid exists after docker create).
                 if log_file_path is not None and not is_containerd:
                     self._setup_log_dir_quota_shared(log_file_path)
+                if not is_containerd:
+                    self._setup_kata_disk_quota_shared()
                 self._setup_local_volumes_quota_shared()
 
                 self._container_process = await loop.run_in_executor(executor, self._docker_start)
@@ -984,6 +1019,8 @@ class DockerDeployment(AbstractDeployment):
         # restart path also produces a valid self._container_process. Without
         # this, _stop() would skip its `if self._container_process is not None`
         # branch and never call docker kill / cleanup.
+        if self._config.use_kata_runtime and (DockerUtil.get_docker_info() or {}).get("Driver") == "overlay2":
+            self._setup_kata_disk_quota_shared()
         self._container_process = await loop.run_in_executor(executor, self._docker_start)
 
         # Recover port mappings from the persisted service status file.
@@ -1048,6 +1085,7 @@ class DockerDeployment(AbstractDeployment):
         # Build docker create command from archived image.
         env_arg = ["-e", f"ROCK_TIME_ZONE={env_vars.ROCK_TIME_ZONE}"]
         volume_args = self._prepare_volume_mounts()
+        log_file_path: str | None = None
         if env_vars.ROCK_LOGGING_PATH:
             log_file_path = f"{env_vars.ROCK_LOGGING_PATH}/{self._container_name}"
             os.makedirs(log_file_path, exist_ok=True)
@@ -1100,6 +1138,10 @@ class DockerDeployment(AbstractDeployment):
 
         await loop.run_in_executor(executor, self._docker_create, cmds)
         try:
+            if self._config.use_kata_runtime and (DockerUtil.get_docker_info() or {}).get("Driver") == "overlay2":
+                if log_file_path is not None:
+                    self._setup_log_dir_quota_shared(log_file_path)
+                self._setup_kata_disk_quota_shared()
             self._container_process = await loop.run_in_executor(executor, self._docker_start)
         except Exception:
             DockerUtil.remove_container_force(self._container_name)
