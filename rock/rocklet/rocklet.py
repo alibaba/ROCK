@@ -10,10 +10,12 @@ Use Rocklet.create(**kwargs) to obtain the right subclass for the current OS.
 import asyncio
 import os
 import shutil
+import signal
 import subprocess
 import sys
 from abc import ABC, abstractmethod
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import suppress
 from pathlib import Path
 from typing import Any
 
@@ -222,14 +224,38 @@ class Rocklet(AbstractSandbox, ABC):
         if command.env is not None:
             process_env = os.environ.copy()
             process_env.update(command.env)
-        return subprocess.run(
+        if os.name != "posix" or command.timeout is None:
+            return subprocess.run(
+                command.command,
+                shell=command.shell,
+                timeout=command.timeout,
+                env=process_env,
+                capture_output=True,
+                cwd=command.cwd,
+            )
+
+        # Give each timed command its own process group, separate from Rocklet and concurrent commands.
+        with subprocess.Popen(
             command.command,
             shell=command.shell,
-            timeout=command.timeout,
             env=process_env,
-            capture_output=True,
             cwd=command.cwd,
-        )
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            start_new_session=True,
+        ) as process:
+            try:
+                stdout, stderr = process.communicate(timeout=command.timeout)
+            except subprocess.TimeoutExpired:
+                # The leader may have exited while descendants still hold the pipes open.
+                # Signal the group before the context manager reaps the leader.
+                with suppress(ProcessLookupError):
+                    os.killpg(process.pid, signal.SIGKILL)
+                raise
+            except BaseException:
+                process.kill()
+                raise
+            return subprocess.CompletedProcess(process.args, process.returncode, stdout, stderr)
 
     async def read_file(self, request: ReadFileRequest) -> ReadFileResponse:
         """Reads a file"""
