@@ -76,8 +76,12 @@ export class HttpUtils {
       headers,
     });
 
-    // Convert request body to snake_case for API
-    const snakeData = objectToSnake(data);
+    // Environment variable names are case-sensitive and can collide in snake_case.
+    const { env, ...fields } = data;
+    const snakeData = objectToSnake(fields);
+    if (env !== undefined) {
+      snakeData.env = env;
+    }
 
     try {
       const response = await client.post<unknown>(url, snakeData);

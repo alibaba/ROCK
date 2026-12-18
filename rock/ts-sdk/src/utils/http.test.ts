@@ -110,6 +110,25 @@ describe('HttpUtils case conversion', () => {
       );
     });
 
+    test('preserves case-sensitive environment names while converting API fields', async () => {
+      const mockPost = jest.fn().mockResolvedValue(createMockResponse(200, 'OK'));
+      mockedAxios.create = jest.fn().mockReturnValue({ post: mockPost });
+      const env = Object.freeze({
+        PATH: '/opt/bin',
+        CUDA_VISIBLE_DEVICES: '0',
+        httpProxy: 'one',
+        http_proxy: 'two',
+      });
+
+      await HttpUtils.post('http://test/create_session', {}, { sandboxId: 'demo', envEnable: true, env });
+
+      expect(mockPost).toHaveBeenCalledWith('http://test/create_session', {
+        sandbox_id: 'demo',
+        env_enable: true,
+        env,
+      });
+    });
+
     test('converts response from snake_case to camelCase', async () => {
       const mockPost = jest.fn().mockResolvedValue({
         data: {
