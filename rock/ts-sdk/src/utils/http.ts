@@ -107,12 +107,13 @@ export class HttpUtils {
    */
   static async get<T = unknown>(
     url: string,
-    headers: Record<string, string>
+    headers: Record<string, string>,
+    signal?: AbortSignal
   ): Promise<HttpResponse<T>> {
     const client = this.createClient({ headers });
 
     try {
-      const response = await client.get<unknown>(url);
+      const response = await client.get<unknown>(url, signal ? { signal } : undefined);
       // Convert response to camelCase for SDK users
       const camelData = objectToCamel(response.data as object) as { status?: string; result?: T; error?: string };
       const httpResponse: HttpResponse<T> = {

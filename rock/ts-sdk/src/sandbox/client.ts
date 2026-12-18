@@ -350,44 +350,40 @@ export class Sandbox extends AbstractSandbox {
 
     logger.info(`Sandbox ID: ${this.sandboxId}`);
 
-    // Wait for sandbox to be alive
-    // First, wait a bit for the backend to process the start request
-    await sleep(2000);
+    const deadline = Date.now() + this.config.startupTimeout * 1000;
+    const checkTimeout = 10000;
+    const checkInterval = 3000;
 
-    const startTime = Date.now();
-    const checkTimeout = 10000; // 10s timeout for each status check
-    const checkInterval = 3000; // 3s between checks
-
-    while (Date.now() - startTime < this.config.startupTimeout * 1000) {
-        let timeoutId: ReturnType<typeof setTimeout> | undefined;
+    while (Date.now() < deadline) {
+      const controller = new AbortController();
+      const timeoutId = setTimeout(() => controller.abort(), Math.min(checkTimeout, deadline - Date.now()));
+      let status: SandboxStatusResponse | undefined;
       try {
-        logger.info(`Checking status... (elapsed: ${Math.round((Date.now() - startTime) / 1000)}s)`);
-        // Use Promise.race to implement timeout for status check
-        const statusPromise = this.getStatus();
-        const timeoutPromise = new Promise<null>((_, reject) => {
-          timeoutId = setTimeout(() => reject(new Error('Status check timeout')), checkTimeout);
-        });
-
-        const status = await Promise.race([statusPromise, timeoutPromise]);
-        if (status) {
-          if (status.namespace !== undefined) {
-            this.namespace = status.namespace ?? null;
-          }
-          if (status.experimentId !== undefined) {
-            this.experimentId = status.experimentId ?? null;
-          }
-        }
-        if (status && status.isAlive) {
-          logger.info('Sandbox is alive');
-          return;
-        }
+        status = await this.getStatus(true, controller.signal);
       } catch (e) {
-        // Status check may fail temporarily during startup, continue waiting
+        // A status request can fail transiently while the backend is starting.
         logger.debug(`Status check failed (will retry): ${e}`);
       } finally {
         clearTimeout(timeoutId);
       }
-      await sleep(checkInterval);
+
+      if (status) {
+        if (status.namespace !== undefined) this.namespace = status.namespace;
+        if (status.experimentId !== undefined) this.experimentId = status.experimentId;
+        if (status.isAlive) {
+          logger.info('Sandbox is alive');
+          return;
+        }
+        const errorMsg = this.parseErrorMessageFromStatus(status.status);
+        if (errorMsg) {
+          throw new InternalServerRockError(
+            `Failed to start sandbox because ${errorMsg}, sandbox: ${this.toString()}`
+          );
+        }
+      }
+
+      const remaining = deadline - Date.now();
+      if (remaining > 0) await sleep(Math.min(checkInterval, remaining));
     }
 
     throw new InternalServerRockError(
@@ -670,10 +666,10 @@ export class Sandbox extends AbstractSandbox {
     }
   }
 
-  async getStatus(includeAllStates: boolean = false): Promise<SandboxStatusResponse> {
+  async getStatus(includeAllStates: boolean = false, signal?: AbortSignal): Promise<SandboxStatusResponse> {
     const url = `${this.url}/get_status?sandbox_id=${this.sandboxId}&include_all_states=${includeAllStates}`;
     const headers = this.buildHeaders();
-    const response = await HttpUtils.get<SandboxStatusResponse & { code?: number }>(url, headers);
+    const response = await HttpUtils.get<SandboxStatusResponse & { code?: number }>(url, headers, signal);
 
     if (response.status !== 'Success') {
       const errorDetail = response.error ? `, error=${response.error}` : '';

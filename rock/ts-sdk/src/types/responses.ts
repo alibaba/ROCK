@@ -54,24 +54,28 @@ export const IsAliveResponseSchema = z.object({
 
 export type IsAliveResponse = z.infer<typeof IsAliveResponseSchema>;
 
+// Unavailable startup metadata is null on the wire and optional in the SDK.
+const optionalStatusString = z.string().nullish().transform(value => value ?? undefined);
+const optionalStatusMap = z.record(z.unknown()).nullish().transform(value => value ?? undefined);
+
 /**
  * Sandbox status response
  */
 export const SandboxStatusResponseSchema = z.object({
   sandboxId: z.string().optional(),
-  status: z.record(z.unknown()).optional(),
-  portMapping: z.record(z.unknown()).optional(),
-  hostName: z.string().optional(),
-  hostIp: z.string().optional(),
+  status: optionalStatusMap,
+  portMapping: optionalStatusMap,
+  hostName: optionalStatusString,
+  hostIp: optionalStatusString,
   isAlive: z.boolean().default(true),
-  image: z.string().optional(),
-  gatewayVersion: z.string().optional(),
-  sweRexVersion: z.string().optional(),
-  userId: z.string().optional(),
-  experimentId: z.string().optional(),
-  namespace: z.string().optional(),
-  cpus: z.number().optional(),
-  memory: z.string().optional(),
+  image: optionalStatusString,
+  gatewayVersion: optionalStatusString,
+  sweRexVersion: optionalStatusString,
+  userId: optionalStatusString,
+  experimentId: optionalStatusString,
+  namespace: optionalStatusString,
+  cpus: z.number().nullish().transform(value => value ?? undefined),
+  memory: optionalStatusString,
   disk: z.string().nullable().default(null),
   diskLimitRootfs: z.string().nullable().default(null),
   state: z.enum(['pending', 'running', 'stopped', 'archiving', 'archived', 'deleted']).nullable().default(null),

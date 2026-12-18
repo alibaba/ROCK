@@ -114,34 +114,86 @@ describe('Sandbox Exception Handling', () => {
 
       await expect(sandbox.start()).rejects.toThrow(RockException);
     });
+  });
 
-    test('should throw InternalServerRockError on startup timeout', async () => {
-      // Mock successful start_async but sandbox never becomes alive
-      mockPost.mockResolvedValueOnce({
-        data: {
-          status: 'Success',
-          result: {
-            sandbox_id: 'test-id',
-            host_name: 'test-host',
-            host_ip: '127.0.0.1',
-          },
-        },
-        headers: {},
-      });
+  describe('start() - status polling', () => {
+    beforeEach(() => {
+      jest.useFakeTimers();
+      mockPost.mockResolvedValue({ data: { status: 'Success', result: { sandbox_id: 'demo' } }, headers: {} });
+    });
 
-      // Mock getStatus to return not alive
+    afterEach(() => {
+      jest.useRealTimers();
+    });
+
+    test.each(['failed', 'timeout'])('reports a %s phase on the first poll', async (phase) => {
       mockGet.mockResolvedValue({
         data: {
           status: 'Success',
           result: {
             is_alive: false,
+            state: 'pending',
+            host_ip: null,
+            port_mapping: null,
+            status: { image_pull: { status: phase, message: 'manifest unknown' } },
           },
         },
         headers: {},
       });
 
-      await expect(sandbox.start()).rejects.toThrow(InternalServerRockError);
-    }, 10000); // 10s timeout for this test
+      const rejection = expect(sandbox.start()).rejects.toMatchObject({
+        name: 'InternalServerRockError',
+        message: expect.stringContaining('imagePull: manifest unknown'),
+      });
+      await jest.advanceTimersByTimeAsync(0);
+      await rejection;
+      expect(mockGet).toHaveBeenCalledTimes(1);
+      expect(mockGet.mock.calls[0]?.[0]).toContain('include_all_states=true');
+      expect(jest.getTimerCount()).toBe(0);
+    });
+
+    test('retries a transient error and a pending phase, then saves startup metadata', async () => {
+      sandbox = new Sandbox({ startupTimeout: 10 });
+      mockGet
+        .mockRejectedValueOnce(new Error('connection reset'))
+        .mockResolvedValueOnce({
+          data: { status: 'Success', result: { is_alive: false, status: { image_pull: { status: 'running' } } } },
+          headers: {},
+        })
+        .mockResolvedValueOnce({
+          data: { status: 'Success', result: { is_alive: true, namespace: 'ns', experiment_id: 'exp' } },
+          headers: {},
+        });
+
+      const started = sandbox.start();
+      await jest.advanceTimersByTimeAsync(6000);
+      await started;
+      expect(mockGet).toHaveBeenCalledTimes(3);
+      expect(sandbox.getNamespace()).toBe('ns');
+      expect(sandbox.getExperimentId()).toBe('exp');
+    });
+
+    test('limits the polling delay to the remaining startup budget', async () => {
+      mockGet.mockResolvedValue({ data: { status: 'Success', result: { is_alive: false } }, headers: {} });
+
+      const rejection = expect(sandbox.start()).rejects.toThrow(InternalServerRockError);
+      await jest.advanceTimersByTimeAsync(2000);
+      await rejection;
+      expect(mockGet).toHaveBeenCalledTimes(1);
+      expect(jest.getTimerCount()).toBe(0);
+    });
+
+    test('cancels a stalled status request at the startup deadline', async () => {
+      mockGet.mockImplementation((_url, { signal }) => new Promise((_, reject) => {
+        signal.addEventListener('abort', () => reject(new Error('aborted')));
+      }));
+
+      const rejection = expect(sandbox.start()).rejects.toThrow('Failed to start sandbox within 2s');
+      await jest.advanceTimersByTimeAsync(2000);
+      await rejection;
+      expect(mockGet.mock.calls[0]?.[1]?.signal.aborted).toBe(true);
+      expect(jest.getTimerCount()).toBe(0);
+    });
   });
 
   describe('execute() - error code handling', () => {
